@@ -24,7 +24,7 @@ class Checks(unittest.TestCase):
             dict(type='qemu', vmid=103, name='template', template=1),
         ]), version=ok('8.4.18'), jobs=ok([dict(time=now-20, status='job errors')]),
             apt=ok([dict(time=now-10, status='OK')]), packages=ok(185),
-            storage_discovery=True, backups={'bk': ok([dict(id=100, time=now-8*86400)]),
+            storage_discovery=True, backups={'bk': ok([dict(id=100, type='lxc', time=now-8*86400)]),
                                                'nas': {'ok': False}})
         report = app.render(data, 'pve-a', now=now)
         for t in ('pve-a | Proxmox Report', 'Pending package updates: 185',
@@ -45,7 +45,7 @@ class Checks(unittest.TestCase):
                 app.calendar_for('weekly', 'Europe/Rome', hour, 'Mon')
 
     def test_gather_count_and_archive_metadata(self):
-        def fake(path, *args):
+        def fake(path, *args, **kwargs):
             if path == '/nodes/pve-a/storage': return [{'storage':'bk'}]
             if path.endswith('/content'):
                 return [{'volid':'bk:backup/vzdump-lxc-100-2026_12_01-04_00_04.tar.zst', 'ctime':1,
@@ -60,8 +60,65 @@ class Checks(unittest.TestCase):
             d=app.gather('pve-a', [])
         self.assertEqual(d['packages']['data'], 2)
         self.assertEqual(d['backups']['bk']['data'][0]['id'], 100)
+        self.assertEqual(d['backups']['bk']['data'][0]['type'], 'lxc')
+        self.assertNotIn('volid', json.dumps(d))
         self.assertNotIn('notes', json.dumps(d))
         self.assertEqual(len(d['inventory']['data']), 1)
+
+    def test_backup_type_and_identity(self):
+        now = 1796095000
+        uid = 'a' * 20
+        old_uid = 'b' * 20
+        records = [
+            dict(volid='pbs:backup/ct/100/new', vmid=100, ctime=now - 10),
+            dict(volid='pbs:backup/vm/100/new', vmid=100, ctime=now - 20),
+            dict(volid='pbs:backup/vm/100/older', vmid=100, ctime=now - 30),
+            dict(volid='pbs:backup/ct/101/new', vmid=101, ctime=now - 40),
+        ]
+        inventory = [
+            dict(type='qemu', vmid=100, name='current', uid=uid),
+            dict(type='lxc', vmid=101, name='legacy'),
+            dict(type='qemu', vmid=102, name='no-backup'),
+        ]
+        records.append(dict(volid='pbs:backup/ct/102/new', vmid=102, ctime=now - 50))
+        def read_config(*args, **kwargs):
+            backup_uid = old_uid if args[2].endswith('/new') else uid
+            return f'meta: ctime=123,uid={backup_uid}\n[snapshot]\nmeta: uid={old_uid}'
+        with patch.object(app, 'pve', return_value=records):
+            backups = {'pbs': ok(app.backup_rows('pve-a', 'pbs', 30))}
+        with patch.object(app, 'cmd', side_effect=read_config) as command:
+            app.verify_backup_identities(backups, {('qemu', 100): uid}, now)
+        self.assertEqual([call.args[2] for call in command.call_args_list],
+                         ['pbs:backup/vm/100/new', 'pbs:backup/vm/100/older'])
+        data = dict(node='pve-a', time=now, inventory=ok(inventory),
+                    storage_discovery=True, backups=backups)
+        report = app.render(data, 'pve-a', now=now)
+        zone = app.ZoneInfo('Europe/Rome')
+        self.assertIn(f'- 100 current: {app.stamp(now - 30, zone)} on pbs\n', report)
+        self.assertRegex(report, r'- 101 legacy: .*IDENTITY UNVERIFIED')
+        self.assertIn('- 102 no-backup: NO BACKUP FOUND ON CHECKED STORAGE', report)
+
+    def test_storage_budget_keeps_partial_snapshot(self):
+        elapsed = 0
+        def list_storage(node, storage, timeout):
+            nonlocal elapsed
+            if storage == 'readable':
+                elapsed += 10
+                return []
+            elapsed += timeout
+            raise subprocess.TimeoutExpired('pvesh', timeout)
+        stores = ['readable', 'offline-a', 'offline-b', 'skipped']
+        def pve(path, *args):
+            return {'version': '9.3.0'} if path.endswith('/version') else []
+        with patch.object(app, 'pve', side_effect=pve), patch.object(app, 'inventory', return_value=[]), \
+                patch.object(app, 'package_count', return_value=0), patch.object(app, 'backup_rows', side_effect=list_storage) as listing, \
+                patch.object(app.time, 'monotonic', side_effect=lambda: elapsed):
+            snapshot = app.gather('pve-a', stores)
+        self.assertEqual([call.args[1:] for call in listing.call_args_list],
+                         [('readable', 90), ('offline-a', 90), ('offline-b', 80)])
+        self.assertEqual(snapshot['inventory'], ok([]))
+        self.assertEqual(snapshot['packages'], ok(0))
+        self.assertEqual(snapshot['backups'], {'readable': ok([]), **{s: {'ok': False} for s in stores[1:]}})
 
     def test_smtp(self):
         for mode, port, auth in [('starttls', 587, 'password'), ('tls', 465, 'password'), ('relay', 25, 'none')]:
