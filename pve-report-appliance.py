@@ -29,6 +29,10 @@ SERVICE = "pvra-mail.service"
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 SMTP_PORTS = {"starttls": 587, "tls": 465, "relay": 25}
 MAX_AGE = 3 * 3600
+PROBE_TIMEOUT = 30
+BACKUP_LIST_BUDGET = 180
+BACKUP_IDENTITY_BUDGET = 60
+BACKUP_TYPES = {"vm": "qemu", "ct": "lxc", "qemu": "qemu", "lxc": "lxc", "openvz": "lxc"}
 
 
 def cmd(*args, capture=True, timeout=90):
@@ -93,8 +97,8 @@ def yes(label):
     return info(label + " [y/N]").lower() in {"s", "si", "sì", "y", "yes"}
 
 
-def pve(path, *args):
-    return json.loads(cmd("pvesh", "get", path, "--output-format", "json", *args))
+def pve(path, *args, timeout=PROBE_TIMEOUT):
+    return json.loads(cmd("pvesh", "get", path, "--output-format", "json", *args, timeout=timeout))
 
 
 def array(value):
@@ -122,17 +126,29 @@ def valid_id(value):
 
 
 def package_count():
-    text = cmd("apt", "list", "--upgradable")
+    text = cmd("apt", "list", "--upgradable", timeout=PROBE_TIMEOUT)
     return sum(bool(re.match(r"^[A-Za-z0-9][A-Za-z0-9+.-]*/\S+\s", line)) for line in text.splitlines())
 
 
-def backup_rows(node, storage):
+def backup_rows(node, storage, timeout):
     out = []
-    for r in array(pve(f"/nodes/{node}/storage/{storage}/content", "--content", "backup")):
-        m = re.search(r"vzdump-(?:lxc|qemu|openvz)-(\d+)-|(?:vm|ct)/(\d+)/", r.get("volid", ""))
-        vmid = r.get("vmid") or (m.group(1) or m.group(2) if m else None)
+    rows = pve(f"/nodes/{node}/storage/{storage}/content", "--content", "backup", timeout=timeout)
+    for r in array(rows):
+        volid = r.get("volid") or ""
+        archive = re.fullmatch(
+            rf"{re.escape(storage)}:backup/(?:vzdump-(qemu|lxc|openvz)-(\d+)-.+|(vm|ct)/(\d+)/.+)",
+            volid,
+        )
+        kind = BACKUP_TYPES.get(r.get("subtype")) or BACKUP_TYPES.get(
+            (r.get("format") or "").removeprefix("pbs-"))
+        vmid = r.get("vmid")
+        if archive:
+            file_kind = archive[1] or archive[3]
+            kind = BACKUP_TYPES[file_kind]
+            vmid = vmid or archive[2] or archive[4]
         v = r.get("verification")
-        out.append({"id": int(vmid) if vmid else None, "time": r.get("ctime"),
+        out.append({"id": int(vmid) if vmid else None, "type": kind, "time": r.get("ctime"),
+                    "uid": r.get("guest-uid") or None, "volid": volid if archive else "",
                     "verification": v.get("state") if isinstance(v, dict) else None})
     return out
 
@@ -146,34 +162,87 @@ def tasks(node, task, limit):
 
 def inventory(node):
     rows = array(pve("/cluster/resources"))
-    fields = ("type", "vmid", "name", "status", "storage", "disk", "maxdisk", "template")
+    fields = ("type", "vmid", "name", "status", "storage", "disk", "maxdisk", "template", "uid")
     return [{k: r[k] for k in fields if k in r} for r in rows if r.get("node") == node]
 
 
-def gather(node, stores):
+def backup_identity(volid, timeout):
+    text = cmd("pvesm", "extractconfig", volid, timeout=timeout)
+    for line in text.splitlines():
+        if line.startswith("["):
+            break
+        if line.startswith("meta:"):
+            match = re.search(r"(?:^|,)uid=([a-z0-9]{20})(?:,|$)", line[5:].strip())
+            return match[1] if match else None
+    return None
+
+
+def verify_backup_identities(backups, guests, now):
+    deadline = time.monotonic() + BACKUP_IDENTITY_BUDGET
+    candidates = []
+    for result in backups.values():
+        for row in result.get("data", []):
+            volid = row.pop("volid")
+            key = row["type"], row["id"]
+            ts = row["time"]
+            if key in guests and isinstance(ts, (int, float)) and 0 < ts <= now:
+                candidates.append((ts, key, volid, row))
+    confirmed = set()
+    for _, key, volid, row in sorted(candidates, key=lambda item: item[0], reverse=True):
+        if key in confirmed:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if not row["uid"] and volid:
+            try:
+                row["uid"] = backup_identity(volid, min(5, remaining))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
+                print(f"Backup identity could not be read: {type(e).__name__}", file=sys.stderr)
+        if row["uid"] == guests[key]:
+            confirmed.add(key)
+
+
+def gather_backups(node, stores):
+    deadline = time.monotonic() + BACKUP_LIST_BUDGET
     if not stores:
         discovered = probe(lambda: sorted({valid_id(r["storage"]) for r in array(
             pve(f"/nodes/{node}/storage", "--content", "backup", "--enabled", "1")) if r.get("storage")}))
     else:
         discovered = {"ok": True, "data": stores}
-    return {
+    backups = {}
+    for storage in discovered.get("data", []):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            backups[storage] = {"ok": False}
+        else:
+            backups[storage] = probe(lambda: backup_rows(node, storage, min(90, remaining)))
+    return discovered["ok"], backups
+
+
+def gather(node, stores):
+    snapshot = {
         "node": node, "time": int(time.time()),
         "inventory": probe(lambda: inventory(node)),
         "version": probe(lambda: pve(f"/nodes/{node}/version")["version"]),
         "packages": probe(package_count),
         "apt": probe(lambda: tasks(node, "aptupdate", 1)),
         "jobs": probe(lambda: tasks(node, "vzdump", 100)),
-        "storage_discovery": discovered["ok"],
-        "backups": {s: probe(lambda: backup_rows(node, s)) for s in discovered.get("data", [])},
     }
+    discovered, backups = gather_backups(node, stores)
+    guests = {(r["type"], int(r["vmid"])): r["uid"] for r in snapshot["inventory"].get("data", [])
+              if r.get("type") in {"qemu", "lxc"} and r.get("vmid") and r.get("uid") and not r.get("template")}
+    verify_backup_identities(backups, guests, time.time())
+    snapshot.update(storage_discovery=discovered, backups=backups)
+    return snapshot
 
 
 def ct_status(ct):
-    return cmd("pct", "status", str(ct)).strip() == "status: running"
+    return cmd("pct", "status", str(ct), timeout=PROBE_TIMEOUT).strip() == "status: running"
 
 
 def ct_config(ct):
-    raw = cmd("pct", "config", str(ct), "--current", "1")
+    raw = cmd("pct", "config", str(ct), "--current", "1", timeout=PROBE_TIMEOUT)
     return {k: v.strip() for line in raw.splitlines() if ": " in line
             for k, v in [line.split(": ", 1)]}
 
@@ -195,8 +264,8 @@ def publish(ct):
         local = Path(d) / "snapshot.json"
         write_json(local, data)
         remote = STATE / ("snapshot-" + uuid.uuid4().hex)
-        cmd("pct", "push", str(ct), str(local), str(remote), "--perms", "0600")
-        inside(ct, "/bin/mv", "-f", "--", str(remote), str(STATE / "snapshot.json"))
+        cmd("pct", "push", str(ct), str(local), str(remote), "--perms", "0600", timeout=PROBE_TIMEOUT)
+        inside(ct, "/bin/mv", "-f", "--", str(remote), str(STATE / "snapshot.json"), timeout=PROBE_TIMEOUT)
     print(f"Snapshot published for {node} to CT {ct}.")
 
 
@@ -332,7 +401,7 @@ def render(data, node, tz="Europe/Rome", now=None, days=7):
         kind = r.get("type")
         status = r.get("status", "unknown")
         if kind in {"qemu", "lxc"} and r.get("vmid") and not r.get("template"):
-            guests[int(r["vmid"])] = r.get("name", "")
+            guests[kind, int(r["vmid"])] = r
             lines.append(f"- {kind.upper()} {r['vmid']} {r.get('name', '')}: {status}")
         elif kind == "storage":
             ratio = f" ({100*r['disk']/r['maxdisk']:.0f}% used)" if r.get("maxdisk") and r.get("disk") is not None else ""
@@ -369,24 +438,34 @@ def render(data, node, tz="Europe/Rome", now=None, days=7):
         unidentified = False
         for storage, records in readable.items():
             for record in records:
-                if record.get("id") is None:
+                if record.get("id") is None or record.get("type") not in {"qemu", "lxc"}:
                     unidentified = True
                 else:
-                    by_guest.setdefault(record["id"], []).append((storage, record))
-        for vmid, name in sorted(guests.items()):
-            copies = by_guest.get(vmid, [])
+                    key = record["type"], record["id"]
+                    by_guest.setdefault(key, []).append((storage, record))
+        for (kind, vmid), guest in sorted(guests.items(), key=lambda item: item[0][1]):
+            uid = guest.get("uid")
+            copies = [(s, r) for s, r in by_guest.get((kind, vmid), [])
+                      if not (uid and r.get("uid") and r["uid"] != uid)]
             known = [(s, r) for s, r in copies if isinstance(r["time"], (int, float)) and 0 < r["time"] <= now]
+            verified = [(s, r) for s, r in known if uid and r.get("uid") == uid]
             if known:
-                s, r = max(known, key=lambda a: a[1]["time"])
+                s, r = max(verified or known, key=lambda a: a[1]["time"])
                 pbsv = f", PBS verification: {r['verification']}" if r.get("verification") else ""
-                desc = f"{stamp(r['time'], zone)} on {s}{pbsv}" + (" | OUTDATED" if r["time"] < cutoff else "")
+                desc = f"{stamp(r['time'], zone)} on {s}{pbsv}"
+                if not verified:
+                    desc += " | IDENTITY UNVERIFIED (type and VMID only)"
+                if r["time"] < cutoff:
+                    desc += " | OUTDATED"
             elif copies:
                 desc = "BACKUP DATE UNKNOWN"
+                if not uid or not any(r.get("uid") == uid for _, r in copies):
+                    desc += " | IDENTITY UNVERIFIED (type and VMID only)"
             elif unidentified:
-                desc = "NO MATCHED BACKUP ON CHECKED STORAGE; some copies lack an ID"
+                desc = "NO MATCHED BACKUP ON CHECKED STORAGE; some copies lack a guest type or ID"
             else:
                 desc = "NO BACKUP FOUND ON CHECKED STORAGE"
-            lines.append(f"- {vmid} {name}: {desc}")
+            lines.append(f"- {vmid} {guest.get('name', '')}: {desc}")
     lines.append("A listed backup does not confirm that it can be restored.")
 
     lines.append("\nNode updates (based on local APT indexes)")
