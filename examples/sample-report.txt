@@ -1,0 +1,25 @@
+Subject: [lab-pve-01] Proxmox Report
+
+lab-pve-01 | Proxmox Report | 2026-12-07 10:00 CET
+Node data collected at: 2026-12-07 09:00 CET
+Proxmox VE: 9.3.0
+
+Inventory and storage
+- Node lab-pve-01: online
+- LXC 200 example-web: running
+- QEMU 201 example-vm: running
+- Storage example-backups: available (31% used)
+
+Archived backup jobs completed in the last 7 days
+- 2026-12-07 03:26 CET: OK
+
+Latest backup per guest (7-day threshold)
+Checked storage(s): example-backups
+- 200 example-web: 2026-12-07 03:20 CET on example-backups
+- 201 example-vm: 2026-12-07 03:24 CET on example-backups
+A listed backup does not confirm that it can be restored.
+
+Node updates (based on local APT indexes)
+Last recorded APT refresh: 2026-12-07 02:00 CET, OK.
+Pending package updates: 12
+Updates inside VMs and containers: NOT CHECKED.

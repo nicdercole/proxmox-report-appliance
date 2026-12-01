@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+smtp.json
+schedule.json
+snapshot.json
+*.zip
