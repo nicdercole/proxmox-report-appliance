@@ -15,7 +15,7 @@ Archived backup jobs completed in the last 7 days
 
 Latest backup per guest (7-day threshold)
 Checked storage(s): example-backups
-- 200 example-web: 2026-12-07 03:20 CET on example-backups
+- 200 example-web: 2026-12-07 03:20 CET on example-backups | IDENTITY UNVERIFIED (type and VMID only)
 - 201 example-vm: 2026-12-07 03:24 CET on example-backups
 A listed backup does not confirm that it can be restored.
 

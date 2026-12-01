@@ -45,7 +45,7 @@ Changing SMTP settings or recipient addresses disables the active schedule until
 
 ## 4. Interpret the report
 
-- **Backup jobs** show archived task results, which can include a mixed outcome when one job covers multiple guests. **Latest backup per guest** is a separate check of archives on readable storage. A failed storage lookup is marked unverified; it is not treated as an empty storage. Backup presence is not a restore test.
+- **Backup jobs** show archived task results, which can include a mixed outcome when one job covers multiple guests. **Latest backup per guest** checks the guest type and VMID and prefers the newest archive whose guest UID matches. An archive with a different UID is excluded. When a UID is missing or could not be read, a type-and-VMID match is marked **IDENTITY UNVERIFIED**. The report marks storages it could not check within the collection time limit as unverified. Backup presence is not a restore test.
 - **Pending package updates** counts packages on the Proxmox host using the existing APT indexes. It includes the host's Debian packages, not just Proxmox packages. If APT history cannot establish a recent successful refresh, the report notes that. No guest patch state is collected.
 - If the data is absent or older than three hours, the report says it could not verify the node. If the node or CT is down, there is no immediate outbound alert. The systemd timer can catch up after downtime.
 
